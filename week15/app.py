@@ -1,12 +1,13 @@
 
-import os
 import base64
 import json
 import re
+
 from flask import Flask, request, jsonify, render_template
 from openai import OpenAI
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
 client = OpenAI(
     base_url="https://krchoi.com/gemma4/v1",
@@ -28,24 +29,25 @@ def ask(prompt, image_bytes=None, mime="image/jpeg"):
 
     response = client.chat.completions.create(
         model="gemma4",
-        messages=[
-            {"role": "user", "content": content}
-        ]
+        messages=[{"role": "user", "content": content}]
     )
 
     return response.choices[0].message.content
 
 
 def parse_json(text):
-    try:
-        text = re.sub(r"```json|```", "", text).strip()
-        start = text.find("{")
-        end = text.rfind("}")
+    if not isinstance(text, str):
+        return None
 
-        if start == -1 or end == -1:
+    try:
+        cleaned = re.sub(r"```(?:json)?", "", text).strip()
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+
+        if start < 0 or end < start:
             return None
 
-        return json.loads(text[start:end + 1])
+        return json.loads(cleaned[start:end + 1])
 
     except (json.JSONDecodeError, TypeError):
         return None
@@ -66,83 +68,104 @@ def analyze():
     if not file.filename:
         return jsonify({"error": "파일을 선택해주세요."}), 400
 
+    if file.mimetype not in ["image/jpeg", "image/png", "image/webp"]:
+        return jsonify({"error": "JPG, PNG, WEBP 이미지 파일만 지원합니다."}), 400
+
     image_bytes = file.read()
 
     if not image_bytes:
         return jsonify({"error": "이미지 파일이 비어 있습니다."}), 400
 
-    mime = file.mimetype or "image/jpeg"
-
     prompt = """
-    이 영수증 사진을 분석해서 메뉴 이름과 가격을 추출해줘.
+    영수증 사진을 읽고 메뉴 이름과 가격을 추출해줘.
 
-    반드시 다음 JSON 형식으로만 답변해줘.
-    다른 설명이나 마크다운은 작성하지 마.
+    반드시 아래 JSON 형식으로만 답변해줘.
+    설명이나 마크다운은 쓰지 마.
 
     {
       "items": [
-        {
-          "name": "메뉴 이름",
-          "price": 10000
-        }
+        {"name": "메뉴 이름", "price": 10000}
       ],
       "total": 10000
     }
 
-    가격은 숫자만 사용해.
-    메뉴와 가격을 정확히 읽을 수 없는 경우 임의로 추측하지 말고
-    해당 항목을 제외해.
-    total에는 영수증에 적힌 최종 결제 금액을 넣어줘.
+    가격과 총액은 숫자만 사용해.
+    읽을 수 없는 메뉴는 추측하지 말고 제외해.
+    total은 영수증에 표시된 최종 결제 금액이야.
     """
 
     try:
-        result = ask(prompt, image_bytes, mime)
+        result = ask(prompt, image_bytes, file.mimetype)
         data = parse_json(result)
 
-        if not data or not isinstance(data.get("items"), list):
+        if not isinstance(data, dict):
             return jsonify({
-                "error": "영수증을 정확히 분석하지 못했습니다. 다시 촬영해주세요."
+                "error": "영수증 분석 결과를 읽지 못했습니다. 사진을 다시 촬영해주세요."
             }), 422
+
+        raw_items = data.get("items")
+
+        if not isinstance(raw_items, list):
+            return jsonify({"error": "메뉴 정보를 찾지 못했습니다."}), 422
 
         items = []
 
-        for item in data["items"]:
+        for item in raw_items:
             if not isinstance(item, dict):
                 continue
 
             name = str(item.get("name", "")).strip()
+            price = item.get("price")
+
+            if not name or isinstance(price, bool):
+                continue
 
             try:
-                price = int(item.get("price", 0))
+                price = int(price)
             except (ValueError, TypeError):
                 continue
 
-            if name and price >= 0:
-                items.append({
-                    "name": name,
-                    "price": price
-                })
+            if price < 0:
+                continue
+
+            items.append({
+                "name": name,
+                "price": price
+            })
 
         if not items:
             return jsonify({
-                "error": "메뉴와 가격을 찾지 못했습니다."
+                "error": "메뉴와 가격을 인식하지 못했습니다."
             }), 422
 
+        total = data.get("total")
+
         try:
-            total = int(data.get("total", sum(i["price"] for i in items)))
+            if isinstance(total, bool):
+                raise ValueError()
+            total = int(total)
+            if total < 0:
+                raise ValueError()
         except (ValueError, TypeError):
-            total = sum(i["price"] for i in items)
+            total = sum(item["price"] for item in items)
 
         return jsonify({
             "items": items,
             "total": total
         })
 
-    except Exception as e:
-        print("Gemma4 오류:", e)
+    except Exception as error:
+        print("Gemma4 분석 오류:", error)
         return jsonify({
-            "error": "AI 분석 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+            "error": "AI 서버 연결에 실패했습니다. 잠시 후 다시 시도해주세요."
         }), 500
+
+
+@app.errorhandler(413)
+def file_too_large(error):
+    return jsonify({
+        "error": "이미지 용량은 10MB 이하로 업로드해주세요."
+    }), 413
 
 
 if __name__ == "__main__":
